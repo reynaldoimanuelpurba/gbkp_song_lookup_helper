@@ -119,6 +119,43 @@
       color: #aaa;
       margin-top: 6px;
     }
+    #dropzone {
+      display: block;
+      border: 2px dashed #c5cbe8;
+      border-radius: 10px;
+      background: #f8f9ff;
+      padding: 18px;
+      text-align: center;
+      color: #5b6bb5;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.2s, border-color 0.2s;
+      margin-bottom: 0;
+    }
+    #dropzone:hover, #dropzone.drag { background: #eef0fb; border-color: #4f6ef7; }
+    #dropzone small { display: block; font-weight: 400; color: #9aa; margin-top: 4px; }
+    #fileInput { display: none; }
+    #fileStatus { font-size: 0.82rem; margin-top: 8px; min-height: 1em; }
+    #fileStatus.ok { color: #27ae60; }
+    #fileStatus.warn { color: #b9770e; }
+    #fileStatus.err { color: #c0392b; }
+    #blockPicker {
+      display: none;
+      margin-top: 10px;
+      padding: 10px 14px;
+      background: #fffaf0;
+      border: 1px solid #f3dfb5;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      color: #6b5420;
+    }
+    #blockPicker .picker-title { margin-bottom: 6px; }
+    #blockPicker label {
+      display: flex; align-items: center; gap: 8px;
+      font-weight: 400; color: #333; margin: 4px 0; cursor: pointer;
+    }
+    .divider { height: 1px; background: #eee; margin: 22px 0 18px; }
   </style>
 </head>
 <body>
@@ -126,9 +163,20 @@
   <h1>🎵 Song Title Lookup</h1>
   <p class="subtitle">KJ · PKJ · NKB · KEE</p>
 
+  <label for="fileInput">Upload File Liturgi</label>
+  <label id="dropzone" for="fileInput">
+    📄 Klik untuk pilih file, atau tarik &amp; lepas ke sini
+    <small>.docx · .pdf · .txt · .doc (best-effort) — lagu KJ / PKJ / NKB / KEE dibaca otomatis</small>
+  </label>
+  <input type="file" id="fileInput" accept=".docx,.docm,.dotx,.doc,.pdf,.txt,.md" />
+  <div id="fileStatus"></div>
+  <div id="blockPicker"></div>
+
+  <div class="divider"></div>
+
   <label for="input">Daftar Lagu (satu per baris)</label>
   <textarea id="input" placeholder="Contoh:&#10;KJ No. 7 : 1, 2&#10;PKJ No. 131 : 1, 2&#10;KJ No. 3 : 1, 2 -- (persembahan)"></textarea>
-  <p class="hint">Format: [KJ/PKJ/NKB/KEE] No. [nomor] : [ayat] -- (keterangan opsional)</p>
+  <p class="hint">Terisi otomatis dari file yang diupload, dan tetap bisa diedit / diketik manual. Format: [KJ/PKJ/NKB/KEE] No. [nomor] : [ayat] -- (keterangan opsional)</p>
 
   <div class="btn-row">
     <button id="btnGenerate" onclick="generate()">Generate</button>
@@ -164,13 +212,14 @@ function generate() {
     if (!trimmed) return null;
 
     // Match: TYPE No. NUM : AYAT -- KETERANGAN
-    const m = trimmed.match(/^(KJ|PKJ|NKB|KEE)\s+No\.?\s*(\d+)\s*(?::([^\-]*))?(?:--\s*(.*))?$/i);
+    const m = trimmed.match(/^(KJ|PKJ|NKB|KEE)\s+No\.?\s*(\d+)\s*(?::\s*(.*?))?\s*(?:--\s*(.*))?$/i);
     if (!m) return { raw: trimmed, error: true };
 
     const type = m[1].toUpperCase();
     const num = m[2];
-    const ayat = m[3] ? m[3].trim().replace(/\s+/g, '') : '';
-    const ket = m[4] ? m[4].trim() : '';
+    const ayat = m[3] ? m[3].trim().replace(/\s*,\s*/g, ',').replace(/\s+/g, ' ') : '';
+    let ket = m[4] ? m[4].trim().replace(/^\(\s*|\s*\)$/g, '') : '';
+    ket = ket.charAt(0).toUpperCase() + ket.slice(1);
     const title = lookupTitle(type, num);
 
     return { type, num, ayat, ket, title };
@@ -232,7 +281,284 @@ function clearAll() {
   document.getElementById('output').value = '';
   document.getElementById('outputSection').style.display = 'none';
   document.getElementById('btnCopy').style.display = 'none';
+  state.songs = []; state.blocks = [];
+  setStatus('', '');
+  renderBlockPicker();
 }
+
+/* =====================================================================
+   Upload file liturgi -> ekstrak daftar lagu -> isi kolom input otomatis
+   ===================================================================== */
+const JSZIP_URL = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
+const PDFJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+const PDFJS_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+const state = { songs: [], blocks: [] };
+
+// KJ / PKJ / NKB / KEE + (No.) + nomor
+const SONG_RE = /\b(PKJ|KJ|NKB|KEE)\.?\s*(?:No\.?\s*)?(\d{1,3})\b/gi;
+
+// Baca bagian setelah nomor lagu: ": 1, 2" / ": 1 – 3" / ": 1 (2x)" / ": 1 --"
+function parseTail(tail) {
+  const RANGE = '\\d+(?:\\s*[-–—]\\s*\\d+)?';
+  const re = new RegExp('^\\s*:\\s*(' + RANGE + '(?:\\s*(?:,|&|dan)\\s*' + RANGE + ')*)', 'i');
+  const m = tail.match(re);
+  let ayat = '', rest = tail;
+  if (m) {
+    ayat = m[1].replace(/\s*,\s*/g, ', ').replace(/\s+/g, ' ').trim();
+    rest = tail.slice(m[0].length);
+    const t = rest.match(/^\s*\(\s*(\d+)\s*x\s*\)/i);
+    if (t) { ayat += ' (' + t[1] + 'x)'; rest = rest.slice(t[0].length); }
+  }
+  // tanda "--" (ayat dinyanyikan sampai selesai, mis. lagu persembahan)
+  const open = /^\s*(?:--+|–|—)(?!\s*\d)/.test(rest);
+  return { ayat, open };
+}
+
+// lines: array paragraf/baris teks. Mengembalikan daftar lagu sesuai urutan dokumen.
+function extractSongs(lines, opts = {}) {
+  const usePrev = !!opts.usePrev;
+
+  // Satu file bisa memuat beberapa salinan liturgi (mis. versi Karo & versi Indonesia).
+  // Awal salinan baru = baris "LITURGI ..." yang diikuti heading "A. ..."
+  const starts = [0];
+  for (let i = 1; i < lines.length; i++) {
+    if (/^\s*LITURGI\b/i.test(lines[i]) &&
+        lines.slice(i + 1, i + 4).some(l => /^\s*A\.\s+\S/.test(l))) starts.push(i);
+  }
+  const blockOf = i => { let b = 0; starts.forEach((st, k) => { if (i >= st) b = k; }); return b; };
+
+  const songs = [];
+  lines.forEach((line, i) => {
+    const matches = [...line.matchAll(SONG_RE)];
+    const ctx = usePrev && i > 0 ? lines[i - 1] + ' ' + line : line;
+    matches.forEach((m, k) => {
+      const end = m.index + m[0].length;
+      const tailEnd = k + 1 < matches.length ? matches[k + 1].index : line.length;
+      const { ayat, open } = parseTail(line.slice(end, tailEnd));
+      songs.push({
+        type: m[1].toUpperCase(),
+        num: String(parseInt(m[2], 10)),
+        ayat,
+        open,
+        ket: /persembah/i.test(ctx) ? 'Persembahan' : '',
+        block: blockOf(i)
+      });
+    });
+  });
+  return songs;
+}
+
+function songToLine(s) {
+  let line = s.type + ' No. ' + s.num;
+  if (s.ayat) line += ' : ' + s.ayat;
+  if (s.open || s.ket) line += ' --';
+  if (s.ket) line += ' (' + s.ket + ')';
+  return line;
+}
+
+function summarizeBlocks(songs) {
+  const map = new Map();
+  songs.forEach(s => { if (!map.has(s.block)) map.set(s.block, []); map.get(s.block).push(s); });
+  return [...map.entries()].sort((a, b) => a[0] - b[0]).map(([id, arr], n) => {
+    const counts = {};
+    arr.forEach(s => { counts[s.type] = (counts[s.type] || 0) + 1; });
+    return {
+      id, n: n + 1, count: arr.length,
+      label: Object.entries(counts).map(([t, c]) => t + ' ×' + c).join(', ')
+    };
+  });
+}
+
+/* ---------- pembaca file ---------- */
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement('script');
+    el.src = src;
+    el.onload = resolve;
+    el.onerror = () => reject(new Error('gagal memuat library dari internet (' + src.split('/')[5] + '). Cek koneksi internet.'));
+    document.head.appendChild(el);
+  });
+}
+async function ensureJSZip() {
+  if (!window.JSZip) await loadScript(JSZIP_URL);
+}
+async function ensurePdfJs() {
+  if (window.pdfjsLib) return;
+  await loadScript(PDFJS_URL);
+  // worker dimuat lewat Blob supaya jalan juga saat file dibuka langsung dari komputer (file://)
+  const code = await (await fetch(PDFJS_WORKER_URL)).text();
+  pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+}
+
+function docxXmlToParagraphs(xml) {
+  xml = xml.replace(/<mc:Fallback>[\s\S]*?<\/mc:Fallback>/g, '');
+  const decode = t => t.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(+d))
+    .replace(/&amp;/g, '&');
+  const out = [];
+  for (const pm of xml.matchAll(/<w:p[\s>][\s\S]*?<\/w:p>/g)) {
+    let text = '';
+    for (const m of pm[0].matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:tab\s*\/>|<w:(?:br|cr)\s*\/>/g)) {
+      if (m[1] !== undefined) text += decode(m[1]);
+      else if (m[0].startsWith('<w:tab')) text += '\t';
+      else text += '\n';
+    }
+    out.push(text);
+  }
+  return out;
+}
+
+async function docxToLines(buf) {
+  await ensureJSZip();
+  const zip = await JSZip.loadAsync(buf);
+  const entry = zip.file('word/document.xml');
+  if (!entry) throw new Error('struktur file .docx tidak dikenali');
+  return docxXmlToParagraphs(await entry.async('string'));
+}
+
+// Item teks pdf.js -> baris (dikelompokkan berdasarkan posisi vertikal)
+function pdfItemsToLines(items) {
+  const rows = [];
+  let cur = null;
+  items.forEach(it => {
+    if (typeof it.str !== 'string') return;
+    const x = it.transform[4], y = it.transform[5];
+    if (!cur || Math.abs(y - cur.y) > 3) { cur = { y, text: '', endX: null }; rows.push(cur); }
+    if (cur.endX !== null && x - cur.endX > 1 && !/^\s/.test(it.str) && !/\s$/.test(cur.text)) cur.text += ' ';
+    cur.text += it.str;
+    cur.endX = x + (it.width || 0);
+  });
+  return rows.map(r => r.text);
+}
+
+// Gabungkan baris yang referensi lagunya terputus di akhir baris (mis. "...: KJ No." + "19 : 1, 2")
+function mergeBrokenRefs(lines) {
+  const OPEN_END = /\b(?:PKJ|KJ|NKB|KEE)\.?\s*(?:No\.?)?\s*(?:\d{1,3}\s*:)?\s*$/i;
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    let l = lines[i];
+    while (OPEN_END.test(l) && i + 1 < lines.length) { l += ' ' + lines[++i]; }
+    out.push(l);
+  }
+  return out;
+}
+
+async function pdfToLines(buf) {
+  await ensurePdfJs();
+  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
+  let lines = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const content = await page.getTextContent();
+    lines = lines.concat(pdfItemsToLines(content.items));
+  }
+  return mergeBrokenRefs(lines.map(l => l.replace(/\u00a0/g, ' ').trim()).filter(Boolean));
+}
+
+// .doc lama (binary): best-effort, coba beberapa cara decode lalu pilih yang menemukan lagu terbanyak
+function legacyDocToLines(buf) {
+  const u8 = new Uint8Array(buf);
+  const texts = [
+    new TextDecoder('windows-1252').decode(u8),
+    new TextDecoder('utf-16le').decode(u8),
+    new TextDecoder('utf-16le').decode(u8.subarray(1))
+  ];
+  let best = [], bestCount = -1;
+  texts.forEach(t => {
+    const lines = t.split(/[\r\n\u0007\u000b\f\u0000]+/)
+      .map(l => l.replace(/[\u0001-\u0008\u000e-\u001f]/g, '').replace(/\u00a0/g, ' ').trim())
+      .filter(Boolean);
+    const c = extractSongs(lines).length;
+    if (c > bestCount) { best = lines; bestCount = c; }
+  });
+  return best;
+}
+
+async function readFileLines(file) {
+  const name = file.name.toLowerCase();
+  const buf = await file.arrayBuffer();
+  if (/\.(docx|docm|dotx)$/.test(name)) return { lines: await docxToLines(buf), usePrev: false };
+  if (/\.pdf$/.test(name)) return { lines: await pdfToLines(buf), usePrev: true };
+  if (/\.doc$/.test(name)) return { lines: legacyDocToLines(buf), usePrev: false };
+  return { lines: new TextDecoder('utf-8').decode(buf).split(/\r?\n/), usePrev: false };
+}
+
+/* ---------- UI ---------- */
+function setStatus(msg, cls) {
+  const el = document.getElementById('fileStatus');
+  el.textContent = msg;
+  el.className = cls || '';
+}
+
+function renderBlockPicker() {
+  const box = document.getElementById('blockPicker');
+  box.innerHTML = '';
+  if (state.blocks.length < 2) { box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  const title = document.createElement('div');
+  title.className = 'picker-title';
+  title.textContent = 'File ini berisi ' + state.blocks.length + ' salinan liturgi (mis. beda bahasa) dengan daftar lagu berbeda. Centang yang mau dipakai:';
+  box.appendChild(title);
+  state.blocks.forEach(b => {
+    const label = document.createElement('label');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.value = b.id; cb.checked = true;
+    cb.addEventListener('change', applySelection);
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode('Bagian ' + b.n + ' — ' + b.count + ' lagu (' + b.label + ')'));
+    box.appendChild(label);
+  });
+}
+
+function applySelection() {
+  const multi = state.blocks.length > 1;
+  const chosen = new Set([...document.querySelectorAll('#blockPicker input:checked')].map(i => +i.value));
+  const lines = state.songs.filter(s => !multi || chosen.has(s.block)).map(songToLine);
+  document.getElementById('input').value = lines.join('\n');
+  if (lines.length) {
+    generate();
+  } else {
+    document.getElementById('output').value = '';
+    document.getElementById('outputSection').style.display = 'none';
+    document.getElementById('btnCopy').style.display = 'none';
+  }
+}
+
+async function handleFile(file) {
+  setStatus('Membaca ' + file.name + ' …', '');
+  try {
+    const { lines, usePrev } = await readFileLines(file);
+    const clean = lines.map(l => l.replace(/\u00a0/g, ' ').trim()).filter(Boolean);
+    state.songs = extractSongs(clean, { usePrev });
+    state.blocks = summarizeBlocks(state.songs);
+    renderBlockPicker();
+    if (!state.songs.length) {
+      document.getElementById('input').value = '';
+      applySelection();
+      setStatus('Tidak ada lagu KJ / PKJ / NKB / KEE yang ditemukan di ' + file.name +
+        '. Jika PDF-nya hasil scan (berupa gambar), teksnya tidak bisa dibaca.', 'warn');
+      return;
+    }
+    applySelection();
+    setStatus('✓ ' + file.name + ': ditemukan ' + state.songs.length + ' lagu. Hasil di bawah bisa diedit.', 'ok');
+  } catch (e) {
+    setStatus('Gagal membaca file: ' + e.message, 'err');
+  }
+}
+
+(function initUpload() {
+  const dz = document.getElementById('dropzone');
+  ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('drag'); }));
+  dz.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; if (f) handleFile(f); });
+  document.getElementById('fileInput').addEventListener('change', e => {
+    const f = e.target.files[0];
+    if (f) handleFile(f);
+    e.target.value = '';
+  });
+})();
 </script>
 </body>
 </html>
